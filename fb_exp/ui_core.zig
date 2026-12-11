@@ -68,7 +68,7 @@ const AtlasView = struct {
 var scratch_backing: [4 * 1024 * 1024]u8 align(64) = undefined;
 
 // ---------------------------------------------------------------------------
-// 1. SIMD 16x16 Tile-Diff
+// 1. SIMD 16x16 Tile-Diff (AVX2 32-byte + 16-byte loads per 48-byte RGB row)
 // ---------------------------------------------------------------------------
 
 export fn tile_diff_16x16(
@@ -93,8 +93,10 @@ export fn tile_diff_16x16(
     const prev_slice = prev_rgb[0..total_bytes];
     const curr_slice = curr_rgb[0..total_bytes];
 
+    const Vec32 = @Vector(32, u8);
     const Vec16 = @Vector(16, u8);
-    const zero_v: Vec16 = @splat(0);
+    const zero32: Vec32 = @splat(0);
+    const zero16: Vec16 = @splat(0);
 
     var num_dirty: i32 = 0;
     var min_tx: usize = tiles_x;
@@ -114,15 +116,12 @@ export fn tile_diff_16x16(
             var r: usize = 0;
             while (r < 16) : (r += 1) {
                 const off = (base_y + r) * row_stride + base_x_bytes;
-                const p0: Vec16 = prev_slice[off..][0..16].*;
-                const c0: Vec16 = curr_slice[off..][0..16].*;
-                const p1: Vec16 = prev_slice[off + 16 ..][0..16].*;
-                const c1: Vec16 = curr_slice[off + 16 ..][0..16].*;
-                const p2: Vec16 = prev_slice[off + 32 ..][0..16].*;
-                const c2: Vec16 = curr_slice[off + 32 ..][0..16].*;
+                const p0: Vec32 = prev_slice[off..][0..32].*;
+                const c0: Vec32 = curr_slice[off..][0..32].*;
+                const p1: Vec16 = prev_slice[off + 32 ..][0..16].*;
+                const c1: Vec16 = curr_slice[off + 32 ..][0..16].*;
 
-                const diff = (p0 ^ c0) | (p1 ^ c1) | (p2 ^ c2);
-                if (@reduce(.Or, diff != zero_v)) {
+                if (@reduce(.Or, (p0 ^ c0) != zero32) or @reduce(.Or, (p1 ^ c1) != zero16)) {
                     is_dirty = true;
                     break;
                 }
@@ -341,7 +340,7 @@ fn extractContrastAlpha(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Glyph Resampling, SIMD i8 Atlas Matching, Valley DP & Dot-Above-Stem
+// 3. Glyph Resampling, AVX2/FMA i8 Atlas Matching, Valley DP & Dot-Above-Stem
 // ---------------------------------------------------------------------------
 
 fn resampleLineVertical(
@@ -472,14 +471,14 @@ fn matchPatchSIMD(patch: *const [PATCH_DIM]f32, atlas: AtlasView) MatchResult {
     const mean: f32 = @reduce(.Add, sum_v) * (1.0 / @as(f32, @floatFromInt(PATCH_DIM)));
     const mean_v: Vec8 = @splat(mean);
 
-    // 2. Zero-mean & compute L2 norm
+    // 2. Zero-mean & compute L2 norm (explicit FMA)
     var norm_vec: [PATCH_DIM]f32 align(32) = undefined;
     var sq_v: Vec8 = @splat(0.0);
     i = 0;
     while (i < PATCH_DIM) : (i += 8) {
         const centered: Vec8 = patch[i..][0..8].* - mean_v;
         norm_vec[i..][0..8].* = centered;
-        sq_v += centered * centered;
+        sq_v = @mulAdd(Vec8, centered, centered, sq_v);
     }
     const norm_sq = @reduce(.Add, sq_v);
     const norm = @sqrt(norm_sq);
@@ -490,7 +489,7 @@ fn matchPatchSIMD(patch: *const [PATCH_DIM]f32, atlas: AtlasView) MatchResult {
         norm_vec[i..][0..8].* = @as(Vec8, norm_vec[i..][0..8].*) * inv_norm_v;
     }
 
-    // 3. Dot product against all i8 templates using SIMD
+    // 3. Dot product against all i8 templates using 256-bit SIMD + FMA
     var best_score: f32 = -1e9;
     var best_idx: usize = 0;
     for (0..atlas.num_templates) |t| {
@@ -505,8 +504,8 @@ fn matchPatchSIMD(patch: *const [PATCH_DIM]f32, atlas: AtlasView) MatchResult {
             const t1_i8: Vec8I8 = tmpl[k + 8 ..][0..8].*;
             const t0: Vec8 = @floatFromInt(t0_i8);
             const t1: Vec8 = @floatFromInt(t1_i8);
-            acc0 += p0 * t0;
-            acc1 += p1 * t1;
+            acc0 = @mulAdd(Vec8, p0, t0, acc0);
+            acc1 = @mulAdd(Vec8, p1, t1, acc1);
         }
         const dot = @reduce(.Add, acc0 + acc1) * (1.0 / 127.0);
         if (dot > best_score) {

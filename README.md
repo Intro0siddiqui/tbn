@@ -1,13 +1,13 @@
 # tbn
 
-WM-agnostic, pure-CPU framebuffer UI parser with a **Zig 0.17.1** SIMD hot path (`libui_parser.so`) and a Python/NumPy benchmark harness.
+WM-agnostic, pure-CPU framebuffer UI parser with a **Zig 0.17.1** AVX2/FMA SIMD hot path (`libui_parser.so`) and a Python/NumPy benchmark harness.
 
 ## Architecture
 
 - **`fb_exp/ui_core.zig`** — Zero-heap-allocation (`std.heap.FixedBufferAllocator` over a static 4 MB BSS arena), bounds-checked Zig 0.17.1 core compiled as a C ABI shared library:
-  - `@Vector(16, u8)` SIMD 16×16 tile-diff (`tile_diff_16x16`)
+  - `@Vector(32, u8)` + `@Vector(16, u8)` AVX2 16×16 tile-diff (`tile_diff_16x16`, 2 vector loads per 48-byte RGB row)
   - Window & region segmentation (`BAR`, `SIDE`, `MAIN`) and widget/text extraction (`parse_and_read_frame`, `parse_and_read_region`)
-  - Contrast-normalized glyph resampling, `@Vector(8, f32)` SIMD `i8` font-atlas dot-product matching, valley-restricted DP touching-glyph splitter, and raw-alpha dot-above-stem refinement (`i` vs `l`/`I`)
+  - Contrast-normalized glyph resampling, `@Vector(8, f32)` + `@mulAdd` AVX2/FMA `i8` font-atlas dot-product matching, valley-restricted DP touching-glyph splitter, and raw-alpha dot-above-stem refinement (`i` vs `l`/`I`)
 - **`fb_exp/ui_parser.py`** — One-time Cairo `int8` font atlas builder (`39.58 KB`, 210 `16×12` templates), `ctypes` bindings to `libui_parser.so`, 2-level hierarchical collapse (`format_level0`, `expand`, `find`), delta-only output (`parse_delta`), and cropped visual fallback (`inspect`).
 - **`fb_exp/capture_frames.py`** — Headless `Xvfb` (`1280×720x24`) + GTK3 test harness that captures `frame0.npy` and `frame1.npy` (mutating `Submit` → `Submitted`).
 - **`fb_exp/benchmark.py`** — 50-run warm benchmark suite measuring full-frame latency, delta latency, exact character/word accuracy, token estimates, and `inspect()` pixel/patch reduction.
@@ -20,11 +20,12 @@ Requires **Zig 0.17.1** and Python 3 (`numpy`, `pycairo`, `pillow`, `PyGObject`,
 # 1. Run Zig unit tests
 zig test fb_exp/ui_core.zig
 
-# 2. Build the stripped shared library (95.35 KB)
-zig build-lib fb_exp/ui_core.zig -dynamic -O ReleaseFast -fstrip -femit-bin=fb_exp/libui_parser.so
+# 2. Build the stripped shared library targeting your native CPU (AVX2 + FMA)
+#    Use -mcpu=x86_64_v3 instead of -mcpu=native for a portable AVX2+FMA binary.
+zig build-lib fb_exp/ui_core.zig -dynamic -O ReleaseFast -mcpu=native -fstrip -femit-bin=fb_exp/libui_parser.so
 
 # (Optional) Build with runtime safety checks enabled
-zig build-lib fb_exp/ui_core.zig -dynamic -O ReleaseSafe -femit-bin=fb_exp/libui_parser.so
+zig build-lib fb_exp/ui_core.zig -dynamic -O ReleaseSafe -mcpu=native -femit-bin=fb_exp/libui_parser.so
 
 # 3. Capture headless GTK3 test frames (frame0.npy / frame1.npy)
 python3 fb_exp/capture_frames.py
@@ -33,7 +34,7 @@ python3 fb_exp/capture_frames.py
 python3 -m fb_exp.benchmark
 ```
 
-## Verified Benchmark Results (50 Warm Runs, Pure CPU)
+## Verified Benchmark Results (50 Warm Runs, Pure CPU, Baseline `x86_64` SSE2)
 
 | Metric | Python/NumPy Baseline | Zig 0.17.1 (`ReleaseSafe`) | Zig 0.17.1 (`ReleaseFast`) | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
