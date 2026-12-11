@@ -1,0 +1,15 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Compiled Zig / native artifacts
+*.so
+*.o
+*.a
+.zig-cache/
+zig-out/
+
+# Generated test frames
+fb_exp/frame*.npy
+fb_exp/frame*.png
